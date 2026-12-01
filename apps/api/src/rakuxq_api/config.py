@@ -92,6 +92,7 @@ class Settings:
     engine_allowed_key_ids: tuple[str, ...] = _comma_separated(
         "RAKUXQ_ENGINE_ALLOWED_KEY_IDS"
     )
+    pc_targets_file: str = os.getenv("RAKUXQ_PC_TARGETS_FILE", "")
     engine_threads: int = int(os.getenv("RAKUXQ_ENGINE_THREADS", "1"))
     engine_workers: int = int(os.getenv("RAKUXQ_ENGINE_WORKERS", "1"))
     engine_hash_mb: int = int(os.getenv("RAKUXQ_ENGINE_HASH_MB", "64"))

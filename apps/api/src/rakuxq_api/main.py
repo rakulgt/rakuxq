@@ -13,7 +13,17 @@ from typing import Annotated
 from urllib.parse import urlsplit
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, BeforeValidator, ConfigDict, StrictBool, WithJsonSchema
@@ -40,6 +50,7 @@ from .legal import COOKIE_NAME, DOCUMENTS, HASHES, RECEIPT_SECONDS, VERSION, Con
 from .legal import document_html as legal_document_html
 from .legal import metadata as legal_metadata
 from .metrics import InvalidEventCursor, PublicMetricsStore
+from .pc_compute import analyze_on_pc, resolve_pc_target
 from .providers import OnnxRecognitionProvider, ProviderNotReady
 from .providers.base import RecognitionFailed
 from .service import RecognitionService, recognition_review_message
@@ -779,18 +790,23 @@ def solve_position(
 @app.post("/v1/solve")
 async def solve(
     request: Request,
+    response: Response,
     image: Annotated[UploadFile, File()],
     _api_key: Annotated[APIKeyValidation, Depends(require_engine_api_key)],
     side_to_move: Annotated[str, Form()] = SideToMove.AUTO.value,
     orientation: Annotated[Orientation, Form()] = Orientation.AUTO,
     movetime_ms: Annotated[int | None, Form()] = None,
     max_candidates: Annotated[str | None, Form()] = None,
+    pc: Annotated[str, Form()] = "cloud",
 ):
     try:
         count = parse_max_candidates(max_candidates)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    _analysis_time(movetime_ms, count)
+    budget = _analysis_time(movetime_ms, count)
+    target = None if pc == "cloud" else resolve_pc_target(
+        pc, settings.pc_targets_file, _api_key.key_id if settings.require_api_key else None,
+    )
     data = await _read_image(image)
     recognition = await _recognize(
         data,
@@ -811,12 +827,15 @@ async def solve(
     # Invalid request parameters still use HTTP 422. Once recognition succeeds,
     # analysis failures retain that result for Shortcuts and the audit trail.
     try:
-        analysis = await run_in_threadpool(
-            _run_analysis,
-            recognition.full_fen,
-            movetime_ms,
-            count,
-        )
+        if target is None:
+            analysis = await run_in_threadpool(
+                _run_analysis, recognition.full_fen, movetime_ms, count,
+            )
+            analysis_payload = analysis_to_dict(analysis)
+        else:
+            analysis_payload = await run_in_threadpool(
+                analyze_on_pc, target, recognition.full_fen, budget, count,
+            )
     except HTTPException as exc:
         detail: dict[str, object] = exc.detail if isinstance(exc.detail, dict) else {}
         code = str(detail.get("code", "ENGINE_ANALYSIS_FAILED"))
@@ -825,6 +844,10 @@ async def solve(
             display = "局面已识别，但行棋方与将军状态冲突。请核对轮到谁走及棋子位置。"
         elif invalid:
             display = "局面已识别，但暂不符合解题条件。请核对棋子位置与行棋方。"
+        elif code == "PC_OFFLINE":
+            display = f"局面已识别，{pc} 当前离线。请等主机连上后重试。"
+        elif code == "PC_TIMEOUT":
+            display = f"局面已识别，{pc} 本次出招超时。请稍后重试。"
         else:
             display = "局面已识别，解题暂未完成。请使用返回的 FEN 重试分析。"
         return {
@@ -836,11 +859,14 @@ async def solve(
             "analysis_status": "invalid_position" if invalid else "failed",
             "error": {"code": code, "message": display, "http_status": exc.status_code},
         }
-    analysis_payload = analysis_to_dict(analysis)
-    if public_metrics_store is not None and analysis.best_move is not None:
+    response.headers["X-RakuXQ-Compute-Target"] = pc
+    best_move = analysis_payload.get("best_move")
+    analysis_fen = analysis_payload.get("fen")
+    if (public_metrics_store is not None and isinstance(best_move, dict)
+            and isinstance(analysis_fen, str)):
         try:
             public_metrics_store.record_best_move(
-                recognition.request_id, analysis.fen, analysis.best_move.notation
+                recognition.request_id, analysis_fen, best_move.get("notation")
             )
         except (OSError, sqlite3.Error):
             logger.warning("Unable to attach recommendation to anonymous event")
@@ -850,7 +876,7 @@ async def solve(
         "display_text": analysis_payload["display_text"],
         "recognition": recognition_payload,
         "analysis": analysis_payload,
-        "analysis_status": analysis.status,
+        "analysis_status": analysis_payload["status"],
     }
 
 

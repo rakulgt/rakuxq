@@ -162,6 +162,33 @@ Pikafish 程序与 NNUE 不进入应用发布目录或 Git。升级时先在
 保留入口误认为重新授权试验。`scripts/benchmark-runtime.py` 可用安装好的同一引擎和权重
 对比一次或两次并发，原图只能在服务器内按已有诊断授权使用，输出仅保留耗时和语义摘要。
 
+## 私人出招主机
+
+`POST /v1/solve` 默认由当前服务器识图和出招。向已有引擎权限的调用者开放个人主机时，
+将 `RAKUXQ_PC_TARGETS_FILE` 指向服务账户可读的私有 JSON 文件。配置中的 `port` 是服务器本机
+的 SSH 反向转发端口，`caller_key_ids` 是有权使用这台主机的云端 Key ID，`api_key` 是出招主机的引擎凭据。
+
+```json
+{
+  "PC1": {
+    "port": 18042,
+    "caller_key_ids": ["key_id_for_the_authorized_caller"],
+    "api_key": "pc_engine_api_key"
+  }
+}
+```
+
+个人主机复用仅监听回环地址的 RakuXQ `/v1/analyses`。为隧道使用专用 SSH 凭据和账户，
+只允许在服务器回环地址上监听登记端口。以下为本机引擎监听 `8042` 时的示例。
+
+```powershell
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 `
+  -R 127.0.0.1:18042:127.0.0.1:8042 pc-ssh-alias
+```
+
+验收时，用有权限的调用 Key 对同一张测试图分别省略 `pc` 和传 `pc=PC1`，核对实际执行位置
+与完整识图结果。另测普通 Key 的拒绝响应，以及隧道断开时 `PC_OFFLINE` 和 FEN 保留行为。
+
 ## 回滚
 
 发布失败时脚本会尽量将 `current` 恢复到原版本。手工回滚时，把 `current` 软链接指向上一个

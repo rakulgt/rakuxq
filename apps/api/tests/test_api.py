@@ -1,9 +1,11 @@
+import json
 from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from rakuxq_api.api_keys import APIKeyStore
 from rakuxq_api.domain import BoardPrediction, CellPrediction, Orientation
 from rakuxq_api.engines.base import (
     AnalysisResult,
@@ -13,6 +15,7 @@ from rakuxq_api.engines.base import (
     EngineNotConfigured,
     EngineScore,
     EngineTimeout,
+    analysis_to_dict,
 )
 from rakuxq_api.engines.pikafish import PikafishEngine
 from rakuxq_api.engines.rules import grid_from_fen
@@ -516,7 +519,8 @@ def test_solution_endpoint_rejects_search_time_over_limit():
     assert response.status_code == 422
 
 
-def test_solve_endpoint_combines_recognition_and_engine_analysis():
+@pytest.mark.parametrize("form", [{}, {"pc": "cloud"}])
+def test_solve_endpoint_combines_recognition_and_engine_analysis(form):
     fake_service = RecognitionService(FixedProvider())
     fake_engine = FixedAnalysisEngine()
     with (
@@ -526,10 +530,11 @@ def test_solve_endpoint_combines_recognition_and_engine_analysis():
         response = client.post(
             "/v1/solve",
             files={"image": ("board.png", b"image", "image/png")},
-            data={"side_to_move": "red", "movetime_ms": "300"},
+            data={"side_to_move": "red", "movetime_ms": "300", **form},
         )
 
     assert response.status_code == 200
+    assert response.headers["x-rakuxq-compute-target"] == "cloud"
     payload = response.json()
     assert payload["status"] == "accepted"
     assert payload["fen"].endswith(" w")
@@ -537,6 +542,64 @@ def test_solve_endpoint_combines_recognition_and_engine_analysis():
     assert payload["analysis"]["best_move"]["iccs"] == "h2e2"
     assert payload["analysis"]["score"]["display"] == "红优 186"
     assert payload["display_text"] == "炮二平五 红优 186"
+
+
+def test_solve_uses_only_the_authorized_pc_and_preserves_the_fen_if_it_goes_offline(tmp_path):
+    from rakuxq_api import main
+
+    store = APIKeyStore(tmp_path / "keys.db")
+    allowed_id, allowed_key, _ = store.create("pc caller")
+    other_id, other_key, _ = store.create("cloud caller")
+    registry = tmp_path / "pcs.json"
+    registry.write_text(json.dumps({
+        "PC1": {"port": 18042, "caller_key_ids": [allowed_id], "api_key": "test-worker"},
+    }), encoding="utf-8")
+
+    full_fen = f"{START_FEN} - - 0 1"
+    expected = analysis_to_dict(FixedAnalysisEngine().analyze(full_fen, 300))
+    settings = replace(main.settings, require_api_key=True, pc_targets_file=str(registry),
+                       engine_allowed_key_ids=(allowed_id, other_id))
+    with (
+        patch.object(main, "api_key_store", store),
+        patch.object(main, "settings", settings),
+        patch.object(main, "service", RecognitionService(FixedProvider())),
+        patch.object(main, "analysis_engine") as cloud_engine,
+        patch("rakuxq_api.pc_compute.HTTPConnection") as connection_class,
+    ):
+        transport = connection_class.return_value
+        worker_response = transport.getresponse.return_value
+        worker_response.status = 200
+        worker_response.read.return_value = json.dumps(expected).encode("utf-8")
+        with TestClient(app) as private_client:
+            request = {
+                "files": {"image": ("board.png", b"image", "image/png")},
+                "data": {"pc": "PC1", "side_to_move": "red", "movetime_ms": "300"},
+            }
+            denied = private_client.post("/v1/solve", headers={"X-API-Key": other_key}, **request)
+            assert denied.status_code == 403
+            transport.request.assert_not_called()
+            success = private_client.post(
+                "/v1/solve", headers={"X-API-Key": allowed_key}, **request,
+            )
+            assert success.status_code == 200
+            assert success.headers["X-RakuXQ-Compute-Target"] == "PC1"
+            assert success.json()["analysis"] == expected
+            connection_class.assert_called_once_with("127.0.0.1", 18042, timeout=15)
+            assert transport.request.call_args.args == ("POST", "/v1/analyses")
+            assert json.loads(transport.request.call_args.kwargs["body"]) == {
+                "fen": full_fen, "movetime_ms": 300, "max_candidates": 1,
+            }
+            assert transport.request.call_args.kwargs["headers"]["X-API-Key"] == "test-worker"
+
+            transport.request.side_effect = ConnectionRefusedError
+            offline = private_client.post(
+                "/v1/solve", headers={"X-API-Key": allowed_key}, **request,
+            )
+            assert offline.json()["status"] == "partial_success"
+            assert offline.json()["fen"] == START_FEN
+            assert offline.json()["error"]["code"] == "PC_OFFLINE"
+            assert "X-RakuXQ-Compute-Target" not in offline.headers
+            cloud_engine.analyze.assert_not_called()
 
 
 def test_solve_saves_only_move_notation_to_the_public_event(tmp_path):

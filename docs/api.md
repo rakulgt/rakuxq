@@ -291,8 +291,11 @@ else:
 | `orientation` | `auto` | 棋盘方向 |
 | `movetime_ms` | `3000` | 首选预算；实际单招≤9000、双招≤8000 |
 | `max_candidates` | `auto`（等效 1） | 只算首选；填 `2` 才核验备选≤1000 ms |
+| `pc` | `cloud` | `cloud` 由服务器计算；获授权的调用者可以指定已配置的 `PC1` 等主机 |
 
-这五项不包括 HTTP 头中的 `Authorization: Bearer …`。旧客户端无需修改，默认将少一次备选搜索。
+这些字段不包括鉴权所用的 HTTP 头。省略 `pc` 即使用原有服务器计算。指定个人主机时，
+服务器仍负责识图与返回结果，只将完整 FEN 和搜索参数发给该主机。成功的解题响应通过
+`X-RakuXQ-Compute-Target` 标明执行位置；主机离线或超时时保留识图结果，并返回对应错误。
 不提供 `max_depth` 或 `mode/pro`；已知局面接口 `/v1/solutions` 使用 JSON 的 `time_ms`，不是 `movetime_ms`。
 
 - `fen`：快捷指令已经使用的简化 FEN；
